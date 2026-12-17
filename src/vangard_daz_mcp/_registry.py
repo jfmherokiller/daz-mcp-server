@@ -2258,18 +2258,27 @@ _SET_RENDER_QUALITY_SCRIPT = """\
     var renderMgr = App.getRenderMgr();
     if (!renderMgr) throw "No render manager available";
 
-    // getOptionHelper() returns a DzElement (renderer's option node) which has findProperty
+    // Confirmed live against Daz Studio 6.25.2026: "Max Samples" / "Rendering Quality" are NOT
+    // exposed on renderMgr.getOptionHelper() (that holder only carries general output/dimension
+    // settings — Render Type, Image Path, etc., 16 properties total). They live on the active
+    // Iray renderer's own property holder instead. Confirmed exact label is "Rendering Quality",
+    // not "Render Quality".
+    var iray = renderMgr.findRenderer ? renderMgr.findRenderer("DzIrayRenderer") : null;
+    var holder = iray && typeof iray.getPropertyHolder === 'function' ? iray.getPropertyHolder() : null;
+    // Fall back to the option helper (and then legacy render options) in case a future Daz Studio
+    // version moves these properties, or Iray isn't the active renderer.
     var optHelper = renderMgr.getOptionHelper ? renderMgr.getOptionHelper() : null;
 
-    var targets = ["Max Samples", "Render Quality"];
-    var targetValues = {"Max Samples": args.maxSamples, "Render Quality": args.renderQuality};
+    var targets = ["Max Samples", "Rendering Quality"];
+    var targetValues = {"Max Samples": args.maxSamples, "Rendering Quality": args.renderQuality};
 
     var propertiesSet = [];
     var notFound = [];
 
     for (var i = 0; i < targets.length; i++) {
         var name = targets[i];
-        var prop = optHelper ? optHelper.findProperty(name) : null;
+        var prop = holder ? holder.findProperty(name) : null;
+        if (!prop && optHelper) prop = optHelper.findProperty(name);
         if (prop) {
             prop.setValue(targetValues[name]);
             propertiesSet.push({property: name, value: prop.getValue()});
@@ -2285,6 +2294,139 @@ _SET_RENDER_QUALITY_SCRIPT = """\
     return result;
 })()
 """
+
+# ---------------------------------------------------------------------------
+# Iray render options — generic property access (Phase 6.7 follow-up)
+#
+# Reaches the actual Iray render-settings property surface, confirmed live
+# 2026-08-11 against Daz Studio 6.25.2026: NOT App.getRenderMgr().getRenderOptions()
+# (DzRenderOptions — legacy scanline/RenderMan fields only, no Iray settings at all),
+# but three DzElement-based property holders instead:
+#   - App.getRenderMgr().findRenderer("DzIrayRenderer").getPropertyHolder()
+#       -> 26 top-level Iray properties (Render Mode, Min/Max Samples, Post Denoiser*, ...)
+#       -> .getElementChild(0) = 26 "Photoreal" properties (Firefly Filter, Bloom Filter, ...)
+#       -> .getElementChild(1) = 23 "Interactive" properties (Max Ray Bounces, Shadows, ...)
+#   - App.getRenderMgr().getOptionHelper()
+#       -> 16 general properties (Render Type, Image Path, Render Style, ...)
+# 91 properties total across the four groups, confirmed by live enumeration.
+# ---------------------------------------------------------------------------
+
+_FIND_RENDER_OPTION_PROP_HELPER = """\
+    function findRenderOptionProp(name) {
+        var renderMgr = App.getRenderMgr();
+        if (!renderMgr) return null;
+        var iray = renderMgr.findRenderer ? renderMgr.findRenderer("DzIrayRenderer") : null;
+        var holder = iray && typeof iray.getPropertyHolder === 'function' ? iray.getPropertyHolder() : null;
+        if (holder) {
+            var p = holder.findProperty(name);
+            if (p) return {prop: p, group: "iray"};
+            if (typeof holder.getNumElementChildren === 'function') {
+                var groupNames = ["iray_photoreal", "iray_interactive"];
+                for (var c = 0; c < holder.getNumElementChildren(); c++) {
+                    var child = holder.getElementChild(c);
+                    var cp = child.findProperty(name);
+                    if (cp) return {prop: cp, group: groupNames[c] || ("iray_child_" + c)};
+                }
+            }
+        }
+        var optHelper = renderMgr.getOptionHelper ? renderMgr.getOptionHelper() : null;
+        if (optHelper) {
+            var op = optHelper.findProperty(name);
+            if (op) return {prop: op, group: "general"};
+        }
+        return null;
+    }
+"""
+
+_LIST_RENDER_OPTIONS_SCRIPT = ("""\
+(function(){
+""" + _FIND_RENDER_OPTION_PROP_HELPER + """
+    function describeGroup(holder, groupName, out) {
+        var n = holder.getNumProperties();
+        for (var i = 0; i < n; i++) {
+            var p = holder.getProperty(i);
+            out.push({name: p.getLabel(), type: p.className(), group: groupName});
+        }
+    }
+
+    var renderMgr = App.getRenderMgr();
+    if (!renderMgr) throw new Error("No render manager available");
+    var iray = renderMgr.findRenderer ? renderMgr.findRenderer("DzIrayRenderer") : null;
+    var holder = iray && typeof iray.getPropertyHolder === 'function' ? iray.getPropertyHolder() : null;
+
+    var all = [];
+    if (holder) {
+        describeGroup(holder, "iray", all);
+        if (typeof holder.getNumElementChildren === 'function') {
+            var groupNames = ["iray_photoreal", "iray_interactive"];
+            for (var c = 0; c < holder.getNumElementChildren(); c++) {
+                describeGroup(holder.getElementChild(c), groupNames[c] || ("iray_child_" + c), all);
+            }
+        }
+    }
+    var optHelper = renderMgr.getOptionHelper ? renderMgr.getOptionHelper() : null;
+    if (optHelper) describeGroup(optHelper, "general", all);
+
+    return {count: all.length, properties: all};
+})()
+""")
+
+_GET_RENDER_OPTION_SCRIPT = ("""\
+(function(){
+    var args = getArguments()[0] || {};
+    var propertyName = args.propertyName;
+""" + _FIND_RENDER_OPTION_PROP_HELPER + """
+    var found = findRenderOptionProp(propertyName);
+    if (!found) {
+        throw new Error("Render option property not found: '" + propertyName + "'. Use daz_list_render_options to see valid names.");
+    }
+    return {
+        property: propertyName,
+        group: found.group,
+        type: found.prop.className(),
+        value: found.prop.getValue()
+    };
+})()
+""")
+
+# Property classes whose getValue()/setValue() don't round-trip a simple scalar (colors return a
+# packed/unusable number via getValue(); Int2/Float2 are compound values). Confirmed live
+# 2026-08-11: DzFloatColorProperty.getValue() returns a meaningless packed int, NOT a usable color —
+# needs setFloatColorValue()/getFloatColorValue() instead, which this generic tool doesn't attempt.
+_UNSUPPORTED_RENDER_OPTION_SET_TYPES = (
+    "DzFloatColorProperty", "DzColorProperty", "DzInt2Property", "DzFloat2Property",
+)
+
+_SET_RENDER_OPTION_SCRIPT = ("""\
+(function(){
+    var args = getArguments()[0] || {};
+    var propertyName = args.propertyName;
+    var value = args.value;
+""" + _FIND_RENDER_OPTION_PROP_HELPER + """
+    var found = findRenderOptionProp(propertyName);
+    if (!found) {
+        throw new Error("Render option property not found: '" + propertyName + "'. Use daz_list_render_options to see valid names.");
+    }
+    var prop = found.prop;
+    var propType = prop.className();
+    var unsupported = """ + repr(list(_UNSUPPORTED_RENDER_OPTION_SET_TYPES)) + """;
+    for (var u = 0; u < unsupported.length; u++) {
+        if (propType === unsupported[u]) {
+            throw new Error("'" + propertyName + "' is a " + propType + " — not settable via this generic tool (colors/compound values need a dedicated setter). Found in group: " + found.group);
+        }
+    }
+
+    var oldValue = prop.getValue();
+    prop.setValue(value);
+    return {
+        property: propertyName,
+        group: found.group,
+        type: propType,
+        old_value: oldValue,
+        new_value: prop.getValue()
+    };
+})()
+""")
 
 # ---------------------------------------------------------------------------
 # Phase 2 script constants
@@ -6675,8 +6817,30 @@ _SET_DFORCE_PROPERTY_SCRIPT = """\
 
     var modifier = null;
 
-    // Search node-level modifiers first
-    if (typeof node.getNumModifiers === 'function') {
+    // Preferred: exact lookup via the dForce engine instance. Confirmed live against Daz Studio
+    // 6.25.2026 that DzDForceEngine's "static" SDK methods only work when called on an actual
+    // engine instance (App.getSimulationMgr().findSimulationEngine("DzDForceEngine")), not on the
+    // bare DzDForceEngine class — calling them on the class throws "is not a function".
+    try {
+        var simMgr = App.getSimulationMgr();
+        var engine = simMgr ? simMgr.findSimulationEngine("DzDForceEngine") : null;
+        if (engine) {
+            if (typeof engine.findDForceModifierOnNode === 'function') {
+                modifier = engine.findDForceModifierOnNode(node);
+            }
+            if (!modifier && typeof engine.findDForceModifierOnObject === 'function' && typeof node.getObject === 'function') {
+                var eObj = node.getObject();
+                if (eObj) modifier = engine.findDForceModifierOnObject(eObj);
+            }
+        }
+    } catch (eEngine) {
+        // Engine lookup unavailable on this Daz Studio version — fall through to the fuzzy
+        // class-name search below rather than failing outright.
+    }
+
+    // Fallback: fuzzy class-name search over node-level modifiers (older/unknown Daz Studio
+    // versions where the exact engine-instance lookup above isn't available).
+    if (!modifier && typeof node.getNumModifiers === 'function') {
         for (var i = 0; i < node.getNumModifiers(); i++) {
             var mod = node.getModifier(i);
             if (mod) {
@@ -6869,16 +7033,34 @@ _APPLY_MATERIAL_PRESET_SCRIPT = """\
     if (!node) node = Scene.findNode(nodeLabel);
     if (!node) throw new Error("Node not found: " + nodeLabel);
 
-    // Select only the target node so the preset applies to it
+    // Select only the target node so the preset applies to it. Node
+    // selection alone is NOT sufficient - Material/Shader Preset application
+    // acts on the currently-selected SURFACE(S), not just the selected node;
+    // without also selecting every material zone, openFile() below returns
+    // true (no error) but silently applies nothing (confirmed live while
+    // fixing the identical bug in _CONVERT_TO_IRAY_UBER_SCRIPT).
     Scene.selectAllNodes(false);
     node.select(true);
+    var objForSelect = typeof node.getObject === 'function' ? node.getObject() : null;
+    var shapeForSelect = objForSelect && typeof objForSelect.getCurrentShape === 'function' ? objForSelect.getCurrentShape() : null;
+    if (shapeForSelect) {
+        for (var s = 0; s < shapeForSelect.getNumMaterials(); s++) {
+            shapeForSelect.getMaterial(s).select(true);
+        }
+    }
 
     var ioSettings = new DzFileIOSettings();
     var ok = App.getContentMgr().openFile(presetPath, ioSettings, false);
     if (!ok) throw new Error("Failed to apply material preset. Check that the path exists and is a valid .duf material file: " + presetPath);
 
-    // Collect resulting material names for confirmation
-    var shape = typeof node.getObject === 'function' ? node.getObject() : null;
+    // Collect resulting material names for confirmation. Materials live on
+    // the shape, not the object directly - DzObject has no getNumMaterials()
+    // of its own (see SKILL_DAZSCRIPT.md "Materials - always go through
+    // getCurrentShape()"). Calling it on the bare object throws and was
+    // silently discarding a *successful* preset application, since the
+    // openFile() call above had already completed by this point.
+    var obj = typeof node.getObject === 'function' ? node.getObject() : null;
+    var shape = obj && typeof obj.getCurrentShape === 'function' ? obj.getCurrentShape() : null;
     var matNames = [];
     if (shape) {
         for (var i = 0; i < shape.getNumMaterials(); i++) {
@@ -6893,6 +7075,100 @@ _APPLY_MATERIAL_PRESET_SCRIPT = """\
         preset: presetPath,
         materials: matNames,
         material_count: matNames.length
+    };
+})()
+"""
+
+# WHY THIS EXISTS: content merged/imported into a scene as raw DSON (a
+# hand-authored .duf, or content run through a from-scratch scene-merge
+# pipeline) reliably instantiates as the legacy DzDefaultMaterial ("DAZ
+# Studio Default (RSL)" in the UI) instead of DzUberIrayMaterial, no matter
+# how complete its "studio_material_channels" data is - confirmed by direct
+# isolation testing (byte-for-byte real-asset channel data still comes back
+# as DzDefaultMaterial). Daz's scene-graph *parser* apparently never
+# promotes a material past DzDefaultMaterial from raw JSON alone.
+#
+# What does work: going through Daz's own preset-*application* codepath
+# instead of describing a shader in JSON - the same thing that runs when a
+# user drags a Shader Preset from Smart Content onto a figure
+# (App.getContentMgr().openFile() on a selected node). That path builds a
+# real native shader object rather than parsing one, and reliably flips
+# every material zone on the node from DzDefaultMaterial to genuine
+# DzUberIrayMaterial - confirmed live. It also resets every channel to
+# shader defaults, so callers should follow this with daz_get_material /
+# daz_set_material_property per zone to restore actual diffuse/PBR values
+# and texture maps.
+#
+# If presetPath is omitted, this resolves Daz Studio's own stock "!Iray
+# Uber Base" shader preset (ships with every installation, author "DAZ 3D",
+# ~650 bytes, just the "studio/material/uber_iray" marker with no channel
+# data - its only job is to flip the shader class) via
+# DzContentMgr.getAbsolutePath(), so callers don't need to know where the
+# user's content library lives.
+_CONVERT_TO_IRAY_UBER_SCRIPT = """\
+(function(){
+    var args = getArguments()[0] || {};
+    var nodeLabel = args.nodeLabel;
+    var presetPath = args.presetPath;
+
+    var node = Scene.findNodeByLabel(nodeLabel);
+    if (!node) node = Scene.findNode(nodeLabel);
+    if (!node) throw new Error("Node not found: " + nodeLabel);
+
+    if (!presetPath) {
+        presetPath = App.getContentMgr().getAbsolutePath(
+            "Shader Presets/Iray/DAZ Uber/!Iray Uber Base.duf", false, "");
+        if (!presetPath) {
+            throw new Error(
+                "No presetPath given and the stock 'Iray Uber Base' preset could not be " +
+                "located in any configured content directory. Pass an explicit presetPath."
+            );
+        }
+    }
+
+    function zoneList() {
+        var obj = node.getObject();
+        if (!obj) throw new Error("Node has no geometry: " + nodeLabel);
+        var shape = obj.getCurrentShape();
+        if (!shape) throw new Error("Node has no material shape: " + nodeLabel);
+        var zones = [];
+        for (var i = 0; i < shape.getNumMaterials(); i++) {
+            var m = shape.getMaterial(i);
+            zones.push({ label: m.getLabel(), shader: m.className() });
+        }
+        return zones;
+    }
+
+    var before = zoneList();
+
+    // Select only the target node so the preset applies to it alone. Node
+    // selection alone is NOT sufficient - Shader Preset application acts on
+    // the currently-selected SURFACE(S) (Surfaces-pane-level selection), not
+    // just the selected node. Without explicitly selecting each material
+    // zone too, openFile() below returns true (no error) but silently
+    // converts nothing - confirmed live: a node selected via node.select(true)
+    // alone stayed DzDefaultMaterial after a successful-looking openFile()
+    // call, and only started converting once every DzMaterial on the shape
+    // was also explicitly .select(true)'d.
+    Scene.selectAllNodes(false);
+    node.select(true);
+    var shapeForSelect = node.getObject().getCurrentShape();
+    for (var s = 0; s < shapeForSelect.getNumMaterials(); s++) {
+        shapeForSelect.getMaterial(s).select(true);
+    }
+
+    var ioSettings = new DzFileIOSettings();
+    var ok = App.getContentMgr().openFile(presetPath, ioSettings, false);
+    if (!ok) throw new Error("Failed to apply shader preset: " + presetPath);
+
+    var after = zoneList();
+
+    return {
+        success: true,
+        node: node.getLabel(),
+        preset: presetPath,
+        before: before,
+        after: after
     };
 })()
 """
@@ -7404,6 +7680,19 @@ _REGISTRY: dict[str, tuple[str, str]] = {
         "Render Quality properties",
         _SET_RENDER_QUALITY_SCRIPT,
     ),
+    # Phase 6.7 follow-up: generic Iray render option access
+    "vangard-list-render-options": (
+        "List every discoverable Iray/general render-option property name, type, and group",
+        _LIST_RENDER_OPTIONS_SCRIPT,
+    ),
+    "vangard-get-render-option": (
+        "Get a named Iray or general render-option property's current value",
+        _GET_RENDER_OPTION_SCRIPT,
+    ),
+    "vangard-set-render-option": (
+        "Set a named Iray or general render-option property's value",
+        _SET_RENDER_OPTION_SCRIPT,
+    ),
     # Phase 2: Emotional direction
     "vangard-set-emotion": (
         "Apply emotion morphs and body language adjustments to a character",
@@ -7638,6 +7927,11 @@ _REGISTRY: dict[str, tuple[str, str]] = {
     "vangard-apply-material-preset": (
         "Apply a .duf material preset file to a named scene node",
         _APPLY_MATERIAL_PRESET_SCRIPT,
+    ),
+    "vangard-convert-to-iray-uber": (
+        "Upgrade every material zone on a node from DzDefaultMaterial to DzUberIrayMaterial "
+        "via Daz's own shader-preset-application codepath",
+        _CONVERT_TO_IRAY_UBER_SCRIPT,
     ),
     "vangard-copy-material": (
         "Copy all property values from one material slot to another within the scene",
