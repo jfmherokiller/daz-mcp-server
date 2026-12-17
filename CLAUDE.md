@@ -36,6 +36,9 @@
   accessors, `DzNumericProperty`/`DzFloatProperty` (joint-limit clamping nuance), `DzMorphDeltas`
   (delta read/write + `calculateDeltas()`), and `DzContentReplaceMgr` (the scriptable Camera/Light
   preset replace-mode mechanism).
+- **@SKILL_RIGGING.md**: Conforming/attaching non-native geometry via Transfer Utility
+  (`convertPropToFigure` + `DzTransferUtility`, replaces hand-authored `conform_target`), and
+  Joint Controlled Morphs via the ERC system (`DzERCFreeze`/`DzERCLink`/`DzSceneHelper`).
 
 ## Architecture Summary
 - **Version:** 0.4.0
